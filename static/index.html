@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+body{margin:0;background:#000;color:#cde;font:13px system-ui}
+#panel{position:fixed;top:10px;left:10px;width:320px;max-height:92vh;overflow:auto;z-index:10;
+  background:rgba(0,10,20,.82);border:1px solid #234;border-radius:8px;padding:10px}
+#panel h4{margin:10px 0 4px;color:#7fd}
+#panel input[type=text]{width:100%;box-sizing:border-box;background:#012;color:#cde;border:1px solid #345;padding:4px}
+.row{display:flex;justify-content:space-between;gap:8px}
+#feed div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 0}
+.new{color:#ff5050;font-weight:bold}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px}
+button{background:#123;color:#cde;border:1px solid #345;padding:3px 8px;cursor:pointer}
+</style>
+<script src="//cdn.jsdelivr.net/npm/globe.gl"></script></head>
+<body>
+<div id="panel">
+  <input id="q" type="text" placeholder="Filter: process, org, host, country, IP...">
+  <label><input type="checkbox" id="onlyNew"> only first-seen</label><br>
+  <label><input type="checkbox" id="snd"> sound</label>
+  <label><input type="checkbox" id="fly"> fly to new</label>
+  <button id="replayBtn">Replay last hour</button>
+  <h4>Traffic <span id="bps"></span></h4>
+  <canvas id="spark" width="300" height="40"></canvas>
+  <h4>Top processes</h4><div id="topProc"></div>
+  <h4>Top countries</h4><div id="topCountry"></div>
+  <h4>Recent</h4><div id="feed"></div>
+  <h4>Legend</h4>
+  <div><span class="dot" style="background:#00ffff"></span>HTTPS
+       <span class="dot" style="background:#ff9f1a"></span>QUIC
+       <span class="dot" style="background:#ffe14d"></span>DNS
+       <span class="dot" style="background:#ff5577"></span>HTTP
+       <span class="dot" style="background:#b388ff"></span>other
+       <span class="dot" style="background:#ff3030"></span>first-seen</div>
+</div>
+<div id="globeViz"></div>
+<script>
+const MAX = 60;
+let events = [], replaying = false;
+const totals = {proc:{}, country:{}};
+let bytesThisSec = 0; const series = Array(60).fill(0);
+
+const color = d => d.new ? '#ff3030' : d.port===53 ? '#ffe14d'
+  : (d.proto==='UDP' && d.port===443) ? '#ff9f1a' : d.port===443 ? '#00ffff'
+  : d.port===80 ? '#ff5577' : '#b388ff';
+const fmt = n => n>1e6 ? (n/1e6).toFixed(1)+' MB' : n>1e3 ? (n/1e3).toFixed(1)+' kB' : n+' B';
+const tip = d => `<b>${d.proc||'unknown app'}</b> → ${d.host||d.ip}<br>${d.org||''} · ${d.city||''} ${d.country||''}<br>${d.proto}:${d.port} · ${fmt(d.bytes)}${d.new?'<br><b style="color:#f55">first time seen</b>':''}`;
+
+const globe = new Globe(document.getElementById('globeViz'))
+  .globeImageUrl('//cdn.jsdelivr.net/npm/three-globe/example/img/earth-night.jpg')
+  .arcColor(color)
+  .arcDashLength(0.4).arcDashGap(0.2).arcDashAnimateTime(1500)
+  .arcStroke(d => Math.min(1.2, 0.15 + Math.log10(d.bytes + 1) / 6))
+  .arcLabel(tip)
+  .pointLat('endLat').pointLng('endLng')
+  .pointColor(color).pointAltitude(0.01).pointRadius(0.25).pointLabel(tip)
+  .ringLat('endLat').ringLng('endLng')
+  .ringColor(d => t => `rgba(${d.new ? '255,48,48' : '0,255,255'},${1 - t})`)
+  .ringMaxRadius(3).ringPropagationSpeed(2).ringRepeatPeriod(1200);
+globe.controls().autoRotate = false;
+
+function resize() {
+  globe.width(window.innerWidth).height(window.innerHeight);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const $ = id => document.getElementById(id);
+function matches(d) {
+  if ($('onlyNew').checked && !d.new) return false;
+  const q = $('q').value.trim().toLowerCase();
+  if (!q) return true;
+  return [d.proc, d.org, d.host, d.country, d.ip, d.city].some(v => v && v.toLowerCase().includes(q));
+}
+function render() {
+  const vis = events.filter(matches).slice(-MAX);
+  globe.arcsData(vis); globe.pointsData(vis); globe.ringsData(vis.slice(-10));
+}
+function topList(obj, n=5) {
+  return Object.entries(obj).sort((a,b)=>b[1]-a[1]).slice(0,n)
+    .map(([k,v]) => `<div class="row"><span>${k}</span><span>${fmt(v)}</span></div>`).join('');
+}
+function beep(port) {
+  const ac = beep.ac ||= new AudioContext();
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.frequency.value = 300 + (port % 20) * 40;
+  g.gain.setValueAtTime(0.08, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.25);
+  o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.25);
+}
+function add(d) {
+  events.push(d); if (events.length > 300) events.shift();
+  bytesThisSec += d.bytes;
+  const p = d.proc || 'unknown', c = d.country || '??';
+  totals.proc[p] = (totals.proc[p]||0) + d.bytes;
+  totals.country[c] = (totals.country[c]||0) + d.bytes;
+  $('topProc').innerHTML = topList(totals.proc);
+  $('topCountry').innerHTML = topList(totals.country);
+  const row = document.createElement('div');
+  if (d.new) row.className = 'new';
+  row.textContent = `${d.proc||'?'} → ${d.org||d.host||d.ip} (${d.country||'?'}) ${fmt(d.bytes)}`;
+  $('feed').prepend(row);
+  while ($('feed').children.length > 15) $('feed').lastChild.remove();
+  if (matches(d)) {
+    if ($('snd').checked) beep(d.port || 0);
+    if ($('fly').checked && d.new)
+      globe.pointOfView({lat: d.endLat, lng: d.endLng, altitude: 1.8}, 1200);
+  }
+  render();
+}
+['q','onlyNew'].forEach(id => $(id).addEventListener('input', render));
+
+// sparkline
+setInterval(() => {
+  series.push(bytesThisSec); series.shift();
+  $('bps').textContent = fmt(bytesThisSec) + '/s';
+  bytesThisSec = 0;
+  const cv = $('spark'), g = cv.getContext('2d'), mx = Math.max(...series, 1);
+  g.clearRect(0, 0, cv.width, cv.height); g.strokeStyle = '#0ff'; g.beginPath();
+  series.forEach((v, i) => {
+    const x = i * cv.width / 59, y = cv.height - (v / mx) * (cv.height - 2);
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  });
+  g.stroke();
+}, 1000);
+
+// replay
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+$('replayBtn').onclick = async () => {
+  if (replaying) return;
+  replaying = true;
+  const h = await (await fetch('/history?minutes=60')).json();
+  events = []; render();
+  for (let i = 0; i < h.length; i++) {
+    if (i) await sleep(Math.min(1500, (h[i].ts - h[i-1].ts) * 1000 / 60));  // 60x speed
+    add(h[i]);
+  }
+  replaying = false;
+};
+
+const ws = new WebSocket(`ws://${location.host}/ws`);
+ws.onmessage = e => { if (!replaying) add(JSON.parse(e.data)); };
+</script></body></html>
